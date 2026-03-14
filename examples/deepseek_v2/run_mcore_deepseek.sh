@@ -60,7 +60,7 @@ CP=${12}
 EP=${13}
 SP=${14}
 DO=${15}
-FL=${16}
+FL=${16}  # unused: MLA does not support flash attention, kept for backward compatibility
 SFT=${17}
 ### PARALLEL / BOOL OPTION ###
 
@@ -80,11 +80,9 @@ WARMUP_TOKENS=${25}
 OUTPUT_BASEPATH=${26}
 ### OTHERS ###
 
-if [ $FL = true ]; then
-    export NVTE_FLASH_ATTN=1 NVTE_FUSED_ATTN=0
-elif [ $FL = false ]; then
-    export NVTE_FLASH_ATTN=0 NVTE_FUSED_ATTN=1
-fi
+# NOTE: MLA (Multi-Latent Attention) does not support flash attention.
+# Always use TE Fused Attention as the backend for DeepSeek-V2.
+export NVTE_FLASH_ATTN=0 NVTE_FUSED_ATTN=1
 
 if [ $MODEL_SIZE = A2.4B ]; then
 

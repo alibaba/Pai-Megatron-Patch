@@ -128,16 +128,6 @@ def model_provider(
                     )
         mtp_block_spec = None
         if args.mtp_num_layers is not None:
-            # Get GPT decoder layer specs for the model.
-            if args.spec is not None:
-                transformer_layer_spec = import_module(args.spec)
-            else:
-                # Define the decoder block spec
-                decoder_layer_specs = get_gpt_decoder_layer_specs(
-                    config, use_transformer_engine=use_te, normalization=args.normalization, qk_l2_norm=args.qk_l2_norm, vp_stage=vp_stage
-                )
-                transformer_layer_spec = decoder_layer_specs[-1]
-            # Use spec of the last layer in decoder block as spec of the transformer layer in MTP
             mtp_block_spec = get_gpt_mtp_block_spec(
                 config,
                 transformer_layer_spec,
