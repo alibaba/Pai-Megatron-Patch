@@ -397,7 +397,7 @@ def save_mgmodel(mgmodel, args):
                     if expert_rank // num_local_experts != ep_rank:
                         continue
                     expert_local_rank = expert_rank % num_local_experts
-                    k = k.replace(f'local_experts.{expert_rank}', f'local_experts.{expert_local_rank}')
+                    k = re.sub(r'local_experts\.\d+', f'local_experts.{expert_local_rank}', k, count=1)
                 model_split[k] = v
             save_state_dict(args, [model_split], checkpoint_name)
     if (
@@ -445,7 +445,7 @@ def save_mgmodel(mgmodel, args):
                                 if expert_rank // num_local_experts != ep_rank:
                                     continue
                                 expert_local_rank = expert_rank % num_local_experts
-                                k = k.replace(f'local_experts.{expert_rank}', f'local_experts.{expert_local_rank}')
+                                k = re.sub(r'local_experts\.\d+', f'local_experts.{expert_local_rank}', k, count=1)
                             target_v = v
                         elif 'linear_q_proj' in k or 'linear_q_down_proj' in k or 'linear_kv_down_proj' in k:
                             seg = v.shape[0] // args.tensor_model_parallel_size
@@ -481,7 +481,7 @@ def save_mgmodel(mgmodel, args):
                             elif 'linear_fc2' in k:
                                 seg = v.shape[1] // args.tensor_model_parallel_size
                                 target_v = v[:, seg * tp_rank: seg * (tp_rank + 1)]
-                            k = k.replace(f'local_experts.{expert_rank}', f'local_experts.{expert_local_rank}')
+                            k = re.sub(r'local_experts\.\d+', f'local_experts.{expert_local_rank}', k, count=1)
 
                         elif 'shared_expert' in k and 'gate' not in k:
                             if 'linear_fc1' in k:
