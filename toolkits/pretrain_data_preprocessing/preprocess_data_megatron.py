@@ -2,6 +2,7 @@
 
 """Processing large data for pretraining."""
 import argparse
+import bisect
 import math
 import json
 import os
@@ -29,6 +30,89 @@ token_count_queue = multiprocessing.Queue()
 class IdentitySplitter(object):
     def tokenize(self, *text):
         return text
+
+
+class BFDPacker:
+    """Best-Fit Decreasing bin packing for pretrain sequences.
+
+    Packs variable-length tokenized documents into fixed-length bins
+    of size `bin_capacity`, separated by EOD tokens and padded with
+    `pad_token_id`.
+    """
+
+    def __init__(self, bin_capacity, pad_token_id, eod_token_id):
+        self.bin_capacity = bin_capacity
+        self.pad_token_id = pad_token_id
+        self.eod_token_id = eod_token_id
+
+    def pack(self, documents):
+        """Pack documents into fixed-length bins using best-fit decreasing.
+
+        Args:
+            documents: list of (token_ids: np.ndarray, length: int) tuples,
+                       pre-sorted by length descending.
+
+        Returns:
+            List of packed sequences (list of int), each of length bin_capacity.
+        """
+        bins = []          # list of list[int]  – actual token content per bin
+        # sorted_caps: list of (remaining_capacity, bin_index), ascending by cap
+        sorted_caps = []
+
+        for doc_ids, doc_len in documents:
+            # Documents already have EOD appended by the encoder when --append-eod.
+            # The space needed is just doc_len (includes the trailing EOD).
+            need = doc_len
+            if need > self.bin_capacity:
+                # Truncate oversized document: keep first (capacity - 1) tokens + EOD
+                print(f"WARNING: document length {doc_len} exceeds seq_length "
+                      f"{self.bin_capacity}. Truncating to {self.bin_capacity}.",
+                      file=sys.stderr)
+                doc_ids = np.concatenate(
+                    [doc_ids[:self.bin_capacity - 1],
+                     np.array([self.eod_token_id], dtype=doc_ids.dtype)])
+                need = self.bin_capacity
+
+            # bisect_left on (need, ) finds smallest cap >= need
+            pos = bisect.bisect_left(sorted_caps, (need,))
+            if pos < len(sorted_caps):
+                # Found a bin with enough remaining space
+                cap, bin_idx = sorted_caps.pop(pos)
+                bins[bin_idx].extend(doc_ids.tolist())
+                new_cap = cap - need
+                if new_cap > 0:
+                    ins = bisect.bisect_left(sorted_caps, (new_cap,))
+                    sorted_caps.insert(ins, (new_cap, bin_idx))
+            else:
+                # Open a new bin
+                bin_idx = len(bins)
+                bins.append(list(doc_ids))
+                new_cap = self.bin_capacity - need
+                if new_cap > 0:
+                    ins = bisect.bisect_left(sorted_caps, (new_cap,))
+                    sorted_caps.insert(ins, (new_cap, bin_idx))
+
+        # Pad all bins to bin_capacity
+        for b in bins:
+            pad_len = self.bin_capacity - len(b)
+            if pad_len > 0:
+                b.extend([self.pad_token_id] * pad_len)
+
+        return bins
+
+    def get_stats(self, bins, total_tokens):
+        """Return packing statistics as a dict."""
+        num_bins = len(bins)
+        total_slots = num_bins * self.bin_capacity
+        pad_tokens = total_slots - total_tokens
+        efficiency = (total_tokens / total_slots * 100) if total_slots > 0 else 0.0
+        return {
+            'num_bins': num_bins,
+            'total_tokens': total_tokens,
+            'total_slots': total_slots,
+            'pad_tokens': pad_tokens,
+            'efficiency_pct': efficiency,
+        }
 
 
 class Encoder(object):
@@ -194,6 +278,98 @@ class Partition(object):
         fin.close()
         builders[key].finalize(output_idx_files[key])
 
+    def process_json_file_packed(self, file_name):
+        """Two-pass processing: tokenize all docs, then BFD-pack into seq_length bins."""
+        input_file_name, output_prefix = file_name
+        print("Opening", input_file_name)
+        fin = open(input_file_name, 'r', encoding='utf-8')
+
+        startup_start = time.time()
+        encoder = Encoder(self.args)
+        tokenizer = build_tokenizer(self.args)
+        pool = multiprocessing.Pool(self.workers, initializer=encoder.initializer)
+        encoded_docs = pool.imap(encoder.encode, fin, 32)
+
+        # --- Pass 1: collect all tokenized documents into memory ---
+        all_docs = {key: [] for key in self.args.json_keys}  # key -> list of (np.array, length)
+        total_bytes_processed = 0
+        total_token_count = 0
+        doc_count = 0
+        proc_start = time.time()
+
+        for i, (doc, sentence_lens, bytes_processed, current_token_count) in enumerate(encoded_docs, start=1):
+            total_bytes_processed += bytes_processed
+            total_token_count = current_token_count
+            for key in doc.keys():
+                if len(doc[key]) > 0:
+                    arr = np.array(doc[key], dtype=np.int32)
+                    all_docs[key].append((arr, len(doc[key])))
+            doc_count = i
+            self.print_processing_stats(i, proc_start, total_bytes_processed, total_token_count)
+
+        fin.close()
+        pool.close()
+        pool.join()
+        startup_end = time.time()
+        print(f"Pass 1 complete: {doc_count} documents tokenized in "
+              f"{startup_end - startup_start:.1f}s. Total tokens: {total_token_count}",
+              file=sys.stderr)
+
+        # Resolve pad_token_id
+        pad_token_id = self.args.pad_token_id
+        if pad_token_id is None:
+            if hasattr(tokenizer, 'pad') and tokenizer.pad is not None:
+                pad_token_id = tokenizer.pad
+            elif hasattr(tokenizer, 'pad_token_id') and tokenizer.pad_token_id is not None:
+                pad_token_id = tokenizer.pad_token_id
+            else:
+                pad_token_id = tokenizer.eod
+                print(f"WARNING: tokenizer has no pad_token_id, using eod ({pad_token_id}) as pad.",
+                      file=sys.stderr)
+
+        eod_token_id = tokenizer.eod
+        seq_length = self.args.seq_length
+        packer = BFDPacker(seq_length, pad_token_id, eod_token_id)
+
+        # --- Pass 2: sort, pack, and write ---
+        output_bin_files = {}
+        output_idx_files = {}
+        builders = {}
+
+        for key in self.args.json_keys:
+            output_bin_files[key] = "{}_{}_{}.bin".format(output_prefix, key, "document")
+            output_idx_files[key] = "{}_{}_{}.idx".format(output_prefix, key, "document")
+            builders[key] = indexed_dataset.IndexedDatasetBuilder(
+                output_bin_files[key],
+                dtype=indexed_dataset.DType.optimal_dtype(tokenizer.vocab_size),
+            )
+
+            # Sort documents by length descending
+            docs = all_docs[key]
+            docs.sort(key=lambda x: x[1], reverse=True)
+
+            # Pack
+            packed_bins = packer.pack(docs)
+
+            # Compute actual token count for this key (sum of doc lengths)
+            key_total_tokens = sum(d[1] for d in docs)
+            stats = packer.get_stats(packed_bins, key_total_tokens)
+            print(f"\n=== Packing Stats (key='{key}') ===", file=sys.stderr)
+            print(f"  Documents:        {len(docs)}", file=sys.stderr)
+            print(f"  Packed sequences: {stats['num_bins']}", file=sys.stderr)
+            print(f"  Total tokens:     {stats['total_tokens']}", file=sys.stderr)
+            print(f"  Total slots:      {stats['total_slots']}", file=sys.stderr)
+            print(f"  Pad tokens:       {stats['pad_tokens']}", file=sys.stderr)
+            print(f"  Packing efficiency: {stats['efficiency_pct']:.2f}%", file=sys.stderr)
+
+            # Write packed sequences
+            for packed_seq in packed_bins:
+                builders[key].add_document(packed_seq, [seq_length])
+            builders[key].finalize(output_idx_files[key])
+
+        print(f"Total token count: {total_token_count}")
+        token_count_queue.put(total_token_count)
+
 
 def get_args():
     parser = argparse.ArgumentParser()
@@ -264,11 +440,32 @@ def get_args():
                        default=0,
                        help='extra_vocab_size')
 
+    group = parser.add_argument_group(title='packing')
+    group.add_argument('--best-fit-packing', action='store_true',
+                       help='Enable Best-Fit Decreasing bin packing. '
+                            'Packs multiple documents into fixed-length '
+                            'seq_length sequences to reduce padding waste.')
+    group.add_argument('--pad-token-id', type=int, default=None,
+                       help='Token ID used for padding in packed sequences. '
+                            'Defaults to the tokenizer pad_token_id.')
+
     args = parser.parse_args()
     args.keep_empty = False
 
     if args.tokenizer_type.lower().startswith('bert') and not args.split_sentences:
         print("Are you sure you don't want to split sentences?")
+
+    # Packing validation
+    if args.best_fit_packing:
+        if args.split_sentences:
+            raise ValueError("--best-fit-packing is incompatible with --split-sentences.")
+        if not args.append_eod:
+            print("WARNING: --best-fit-packing requires --append-eod. Enabling it automatically.",
+                  file=sys.stderr)
+            args.append_eod = True
+        if args.partitions > 1:
+            print("WARNING: --best-fit-packing with --partitions > 1 packs each partition "
+                  "independently, which may reduce packing efficiency.", file=sys.stderr)
 
     # some default/dummy values for the tokenizer
     args.rank = 1
@@ -397,8 +594,9 @@ def main():
     # encode partition files in parallel
     processes = []
     input_key = 'sentence_split' if args.split_sentences else 'partition'
+    process_fn = partition.process_json_file_packed if args.best_fit_packing else partition.process_json_file
     for name in in_ss_out_names:
-        p = multiprocessing.Process(target=partition.process_json_file,
+        p = multiprocessing.Process(target=process_fn,
                                     args=((name[input_key], name['output_prefix']),))
         p.start()
         processes.append(p)
