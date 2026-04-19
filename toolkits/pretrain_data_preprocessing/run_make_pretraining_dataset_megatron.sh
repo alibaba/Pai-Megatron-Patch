@@ -13,6 +13,14 @@ json_keys=$3
 output_data_dir=$4
 load_dir=$5
 dataset_name=$6
+packing=${7:-""}
+seq_length=${8:-2048}
+
+# Build optional packing flags
+PACKING_FLAGS=""
+if [ "$packing" = "true" ] || [ "$packing" = "1" ]; then
+  PACKING_FLAGS="--best-fit-packing --seq-length ${seq_length}"
+fi
 
 INPUT="${input_data_dir}"
 
@@ -26,7 +34,8 @@ if [ $tokenizer = "Qwen2Tokenizer" ]; then
   --workers 2 \
   --partitions 2 \
   --keep-sequential-samples \
-  --append-eod
+  --append-eod \
+  ${PACKING_FLAGS}
 
 elif [ $tokenizer = "Qwen3Tokenizer" ]; then
   python preprocess_data_megatron.py \
@@ -38,7 +47,8 @@ elif [ $tokenizer = "Qwen3Tokenizer" ]; then
   --workers 16 \
   --partitions 1 \
   --keep-sequential-samples \
-  --append-eod
+  --append-eod \
+  ${PACKING_FLAGS}
 
 elif [ $tokenizer = "DeepSeekV2Tokenizer" ]; then
   python preprocess_data_megatron.py \
@@ -50,7 +60,8 @@ elif [ $tokenizer = "DeepSeekV2Tokenizer" ]; then
   --workers 8 \
   --partitions 1 \
   --keep-sequential-samples \
-  --append-eod
+  --append-eod \
+  ${PACKING_FLAGS}
 
 elif [ $tokenizer = "LLamaTokenizer" ]; then
   python preprocess_data_megatron.py \
@@ -62,8 +73,9 @@ elif [ $tokenizer = "LLamaTokenizer" ]; then
   --workers 16 \
   --partitions 1 \
   --keep-sequential-samples \
-  --append-eod
-  
+  --append-eod \
+  ${PACKING_FLAGS}
+
 elif [ $tokenizer = "LLama2Tokenizer" ]; then
   python preprocess_data_megatron.py \
   --input ${INPUT} \
@@ -74,7 +86,8 @@ elif [ $tokenizer = "LLama2Tokenizer" ]; then
   --workers 16 \
   --partitions 1 \
   --keep-sequential-samples \
-  --append-eod
+  --append-eod \
+  ${PACKING_FLAGS}
 
 elif [ $tokenizer = "LLama3Tokenizer" ]; then
   python preprocess_data_megatron.py \
@@ -85,7 +98,8 @@ elif [ $tokenizer = "LLama3Tokenizer" ]; then
   --workers 16 \
   --partitions 1 \
   --keep-sequential-samples \
-  --append-eod
+  --append-eod \
+  ${PACKING_FLAGS}
 
 elif [ $tokenizer = "GPT2BPETokenizer" ]; then
   python preprocess_data_megatron.py \
@@ -97,7 +111,8 @@ elif [ $tokenizer = "GPT2BPETokenizer" ]; then
   --keep-sequential-samples \
   --vocab-file /mnt/data/Megatron-LM/gpt2-vocab.json \
   --merge-file /mnt/data/Megatron-LM/gpt2-merges.txt \
-  --append-eod
+  --append-eod \
+  ${PACKING_FLAGS}
 
 fi
 
