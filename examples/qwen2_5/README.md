@@ -205,19 +205,19 @@ false \
 ### 评估格式转换
 您需要将训练/微调后保存的Megatron-Core转换为HuggingFace格式来进行推理评估。
 
-```bash
+```
 cd /workspace/Pai-Megatron-Patch/toolkits/distributed_checkpoints_convertor
-bash hf2mcore_qwen2.5_convertor.sh \
+bash scripts/qwen2_5/run_8xH20.sh \
 0.5B \
 /mnt/qwen-ckpts/Qwen2.5-0.5B-Instruct-to-mcore  \
 /mnt/qwen-ckpts/Qwen2.5-0.5B-Instruct-back    \
-1  \
-1  \
+true \
+true \
 bf16 \
-true \
-true \
 /mnt/qwen-ckpts/Qwen2.5-0.5B-Instruct
 ```
+
+> 说明：`run_8xH20.sh` 第 4 个参数 `MG2HF=true` 表示 mcore→HF 方向（H20 环境；PPU 环境使用同目录 `run_8xPPU.sh`）。参数含义见上文「Megatron-Core模型格式转换」一节。
 
 ### 运行评估工具
 下载评估数据
